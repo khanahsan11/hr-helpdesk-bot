@@ -1,0 +1,488 @@
+require('dotenv').config();
+const express = require('express');
+const axios = require('axios');
+const bodyParser = require('body-parser');
+const nodemailer = require('nodemailer');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+app.use(bodyParser.json());
+
+// Environment variables
+const WEBEX_ACCESS_TOKEN = process.env.WEBEX_ACCESS_TOKEN;
+const SHAREPOINT_URL = process.env.SHAREPOINT_URL || 'https://afiniti.sharepoint.com';
+const HR_EMAIL = process.env.HR_EMAIL || 'hrhelpdesk@afiniti.com';
+const PORT = process.env.PORT || 3000;
+const NODE_ENV = process.env.NODE_ENV || 'production';
+const SERVER_DOMAIN = process.env.SERVER_DOMAIN || 'localhost';
+
+// Logging setup
+const logsDir = path.join(__dirname, 'logs');
+if (!fs.existsSync(logsDir)) {
+    fs.mkdirSync(logsDir, { recursive: true });
+}
+
+const logStream = fs.createWriteStream(path.join(logsDir, 'app.log'), { flags: 'a' });
+const errorStream = fs.createWriteStream(path.join(logsDir, 'error.log'), { flags: 'a' });
+
+function log(message) {
+    const timestamp = new Date().toISOString();
+    const logMessage = `[${timestamp}] ${message}\n`;
+    logStream.write(logMessage);
+    if (NODE_ENV !== 'production') {
+        console.log(logMessage);
+    }
+}
+
+function errorLog(message) {
+    const timestamp = new Date().toISOString();
+    const errorMessage = `[${timestamp}] ERROR: ${message}\n`;
+    errorStream.write(errorMessage);
+    console.error(errorMessage);
+}
+
+// Store form state for each user
+const userSessions = new Map();
+
+const requestTypes = [
+    "Benefits - PK",
+    "Benefits - Romania", 
+    "Benefits - Other Countries",
+    "Benefits - Turkey",
+    "Benefits - UK",
+    "Benefits - US",
+    "Company Policies",
+    "Employment - Verification",
+    "Global Travel Health Insurance",
+    "HR Letters",
+    "NUST Scholarship",
+    "Office Access Request",
+    "Others",
+    "Payroll",
+    "Performance Management",
+    "Stock Options",
+    "Trainings",
+    "Update my Personal Information",
+    "Visa and Relocations"
+];
+
+// Root endpoint
+app.get('/', (req, res) => {
+    res.json({ 
+        message: 'HR Helpdesk Bot API',
+        status: 'running',
+        timestamp: new Date().toISOString(),
+        environment: NODE_ENV,
+        domain: SERVER_DOMAIN,
+        version: '1.0.0',
+        endpoints: {
+            health: '/health',
+            webhook: '/webhook'
+        }
+    });
+});
+
+// Enhanced health check endpoint
+app.get('/health', (req, res) => {
+    const healthCheck = {
+        status: 'OK',
+        timestamp: new Date().toISOString(),
+        uptime: process.uptime(),
+        memory: process.memoryUsage(),
+        version: '1.0.0',
+        environment: NODE_ENV,
+        domain: SERVER_DOMAIN,
+        ssl: process.env.SSL_ENABLED === 'true'
+    };
+    
+    res.status(200).json(healthCheck);
+});
+
+// Webhook endpoint
+app.post('/webhook', async (req, res) => {
+    try {
+        log('Received webhook request');
+        
+        const { data } = req.body;
+        if (!data || !data.id) {
+            errorLog('Invalid webhook data');
+            return res.status(400).send('Invalid data');
+        }
+
+        const messageId = data.id;
+        
+        // Get message details
+        const messageResponse = await axios.get(
+            `https://webexapis.com/v1/messages/${messageId}`,
+            { 
+                headers: { 
+                    Authorization: `Bearer ${WEBEX_ACCESS_TOKEN}`,
+                    'User-Agent': 'HR-HelpDesk-Bot/1.0.0'
+                },
+                timeout: 10000
+            }
+        );
+        
+        const message = messageResponse.data;
+        const userId = message.personId;
+        const userEmail = message.personEmail;
+        const messageText = message.text?.toLowerCase() || '';
+
+        log(`Processing message from ${userEmail}: ${messageText}`);
+
+        // Handle help command
+        if (messageText === 'help' || messageText === 'start') {
+            await sendInitialForm(userId);
+        } else if (messageText.includes('action')) {
+            await handleCardAction(JSON.parse(messageText), userId, userEmail);
+        } else {
+            // Send help message for unknown commands
+            await sendHelpMessage(userId);
+        }
+        
+        res.status(200).send('OK');
+    } catch (error) {
+        errorLog(`Webhook error: ${error.message}`);
+        res.status(500).send('Error processing webhook');
+    }
+});
+
+async function handleCardAction(actionData, userId, userEmail) {
+    const { action, request_type, summary, description } = actionData;
+    
+    try {
+        switch (action) {
+            case 'initial_service_request':
+                await sendServiceRequestForm(userId);
+                break;
+                
+            case 'submit_request':
+                if (!request_type || !summary) {
+                    await sendValidationError(userId);
+                    return;
+                }
+                await processFormSubmission(userId, userEmail, { request_type, summary, description });
+                break;
+                
+            case 'back_to_initial':
+                await sendInitialForm(userId);
+                break;
+                
+            default:
+                await sendHelpMessage(userId);
+        }
+    } catch (error) {
+        errorLog(`Card action error: ${error.message}`);
+        await sendErrorMessage(userId);
+    }
+}
+
+async function sendInitialForm(userId) {
+    try {
+        const message = {
+            "markdown": "## Afiniti HR Helpdesk\n\nHow can we help you today?",
+            "attachments": [
+                {
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "content": {
+                        "type": "AdaptiveCard",
+                        "body": [
+                            {
+                                "type": "TextBlock",
+                                "text": "Afiniti HR Helpdesk",
+                                "size": "large",
+                                "weight": "bolder",
+                                "wrap": true,
+                                "horizontalAlignment": "center"
+                            },
+                            {
+                                "type": "TextBlock",
+                                "text": "How can we help you today?",
+                                "wrap": true,
+                                "horizontalAlignment": "center",
+                                "color": "accent"
+                            }
+                        ],
+                        "actions": [
+                            {
+                                "type": "Action.Submit",
+                                "title": "Service Request",
+                                "data": {
+                                    "action": "initial_service_request"
+                                }
+                            },
+                            {
+                                "type": "Action.OpenUrl",
+                                "title": "Guides",
+                                "url": SHAREPOINT_URL
+                            }
+                        ],
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "version": "1.2"
+                    }
+                }
+            ]
+        };
+        
+        await sendMessage(userId, message);
+        log(`Sent initial form to user ${userId}`);
+    } catch (error) {
+        errorLog(`Error sending initial form: ${error.message}`);
+        throw error;
+    }
+}
+
+async function sendServiceRequestForm(userId) {
+    try {
+        const message = {
+            "markdown": "## Welcome to Afiniti HR Helpdesk\n\nTo submit your query, please choose \"Service Request\" then let us know the details.",
+            "attachments": [
+                {
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "content": {
+                        "type": "AdaptiveCard",
+                        "body": [
+                            {
+                                "type": "TextBlock",
+                                "text": "Welcome to Afiniti HR Helpdesk",
+                                "size": "large",
+                                "weight": "bolder",
+                                "wrap": true
+                            },
+                            {
+                                "type": "TextBlock",
+                                "text": "To submit your query, please choose \"Service Request\" then let us know the details.",
+                                "wrap": true,
+                                "color": "accent"
+                            },
+                            {
+                                "type": "TextBlock",
+                                "text": "(*) Means mandatory",
+                                "size": "small",
+                                "weight": "bolder",
+                                "color": "attention",
+                                "spacing": "medium"
+                            },
+                            {
+                                "type": "Input.ChoiceSet",
+                                "id": "request_type",
+                                "label": "Request Type (*)",
+                                "isRequired": true,
+                                "choices": requestTypes.map(type => ({
+                                    "title": type,
+                                    "value": type
+                                }))
+                            },
+                            {
+                                "type": "Input.Text",
+                                "id": "summary",
+                                "label": "Summary of your request (*)",
+                                "isMultiline": false,
+                                "isRequired": true,
+                                "placeholder": "Brief summary of your request"
+                            },
+                            {
+                                "type": "Input.Text",
+                                "id": "description",
+                                "label": "Description of your request",
+                                "isMultiline": true,
+                                "isRequired": false,
+                                "placeholder": "Detailed description of your request"
+                            }
+                        ],
+                        "actions": [
+                            {
+                                "type": "Action.Submit",
+                                "title": "Back",
+                                "data": {
+                                    "action": "back_to_initial"
+                                }
+                            },
+                            {
+                                "type": "Action.Submit",
+                                "title": "Submit Request",
+                                "data": {
+                                    "action": "submit_request"
+                                }
+                            }
+                        ],
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "version": "1.2"
+                    }
+                }
+            ]
+        };
+        
+        await sendMessage(userId, message);
+        log(`Sent service request form to user ${userId}`);
+    } catch (error) {
+        errorLog(`Error sending service form: ${error.message}`);
+        throw error;
+    }
+}
+
+async function sendHelpMessage(userId) {
+    try {
+        const message = {
+            "markdown": "## 🤖 HR HelpDesk Bot\n\nI'm here to help you with HR-related queries. Please type **'help'** to see options or **'start'** to begin."
+        };
+        await sendMessage(userId, message);
+    } catch (error) {
+        errorLog(`Error sending help message: ${error.message}`);
+    }
+}
+
+async function sendValidationError(userId) {
+    try {
+        const message = {
+            "markdown": "## ⚠️ Please Complete Required Fields\n\nPlease fill in all mandatory fields marked with (*) before submitting."
+        };
+        await sendMessage(userId, message);
+    } catch (error) {
+        errorLog(`Error sending validation error: ${error.message}`);
+    }
+}
+
+async function sendErrorMessage(userId) {
+    try {
+        const message = {
+            "markdown": "## ❌ Submission Error\n\nSorry, there was an error processing your request. Please try again."
+        };
+        await sendMessage(userId, message);
+    } catch (error) {
+        errorLog(`Error sending error message: ${error.message}`);
+    }
+}
+
+async function processFormSubmission(userId, userEmail, formData) {
+    try {
+        // Send confirmation email
+        await sendConfirmationEmail(userEmail, formData);
+        
+        // Send success message
+        const successMessage = {
+            "markdown": `## ✅ Request Submitted Successfully!\n\n**Request Details:**\n- **Type:** ${formData.request_type}\n- **Summary:** ${formData.summary}\n- **Description:** ${formData.description || "Not provided"}\n\nYour request has been sent to ${HR_EMAIL}. You'll receive a confirmation email shortly.`
+        };
+        
+        await sendMessage(userId, successMessage);
+        log(`Form submitted successfully for user ${userEmail}`);
+        
+    } catch (error) {
+        errorLog(`Form submission error: ${error.message}`);
+        await sendErrorMessage(userId);
+    }
+}
+
+async function sendConfirmationEmail(userEmail, formData) {
+    try {
+        const transporter = nodemailer.createTransport({
+            host: process.env.SMTP_HOST || 'smtp.office365.com',
+            port: process.env.SMTP_PORT || 587,
+            secure: false,
+            auth: {
+                user: HR_EMAIL,
+                pass: process.env.EMAIL_PASSWORD
+            },
+            tls: {
+                rejectUnauthorized: false
+            }
+        });
+        
+        const mailOptions = {
+            from: HR_EMAIL,
+            to: userEmail,
+            cc: HR_EMAIL,
+            subject: `HR HelpDesk Request: ${formData.request_type}`,
+            html: `
+                <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+                    <div style="background: linear-gradient(135deg, #2563eb, #4f46e5); padding: 30px; text-align: center;">
+                        <h1 style="color: white; margin: 0;">HR HelpDesk Request Confirmation</h1>
+                    </div>
+                    
+                    <div style="padding: 30px; background: white;">
+                        <div style="background: #f0f9ff; padding: 20px; border-radius: 8px; margin-bottom: 20px;">
+                            <h3 style="color: #0369a1; margin-top: 0;">Request Details</h3>
+                            <table style="width: 100%;">
+                                <tr>
+                                    <td style="padding: 8px 0; color: #64748b; width: 30%;"><strong>Request Type:</strong></td>
+                                    <td style="padding: 8px 0;">${formData.request_type}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 8px 0; color: #64748b;"><strong>Summary:</strong></td>
+                                    <td style="padding: 8px 0;">${formData.summary}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 8px 0; color: #64748b;"><strong>Description:</strong></td>
+                                    <td style="padding: 8px 0;">${formData.description || 'Not provided'}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 8px 0; color: #64748b;"><strong>Submitted By:</strong></td>
+                                    <td style="padding: 8px 0;">${userEmail}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 8px 0; color: #64748b;"><strong>Submission Date:</strong></td>
+                                    <td style="padding: 8px 0;">${new Date().toLocaleString()}</td>
+                                </tr>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            `
+        };
+        
+        await transporter.sendMail(mailOptions);
+        log(`Confirmation email sent to ${userEmail}`);
+    } catch (error) {
+        errorLog(`Email sending error: ${error.message}`);
+        throw error;
+    }
+}
+
+async function sendMessage(userId, messageContent) {
+    try {
+        await axios.post('https://webexapis.com/v1/messages', {
+            toPersonId: userId,
+            markdown: messageContent.markdown,
+            attachments: messageContent.attachments
+        }, {
+            headers: { 
+                Authorization: `Bearer ${WEBEX_ACCESS_TOKEN}`,
+                'Content-Type': 'application/json'
+            },
+            timeout: 10000
+        });
+    } catch (error) {
+        errorLog(`Error sending message to Webex: ${error.message}`);
+        throw error;
+    }
+}
+
+// Error handling middleware
+app.use((error, req, res, next) => {
+    errorLog(`Unhandled error: ${error.message}`);
+    res.status(500).json({ error: 'Internal server error' });
+});
+
+// 404 handler
+app.use((req, res) => {
+    res.status(404).json({ error: 'Endpoint not found' });
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+    log(`HR HelpDesk Bot server started on port ${PORT}`);
+    log(`Environment: ${NODE_ENV}`);
+    log(`Domain: ${SERVER_DOMAIN}`);
+    log(`Health check: http://localhost:${PORT}/health`);
+});
+
+// Graceful shutdown
+process.on('SIGTERM', () => {
+    log('Received SIGTERM, shutting down gracefully');
+    process.exit(0);
+});
+
+process.on('SIGINT', () => {
+    log('Received SIGINT, shutting down gracefully');
+    process.exit(0);
+});
